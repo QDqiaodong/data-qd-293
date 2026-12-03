@@ -102,6 +102,90 @@ closed early so the player notices it received fewer bytes than
 `Content-Length` promised. The player should simply retry the same byte range
 or playlist later; the handler retains no segment body between requests.
 
+## Hot-swappable clip origin
+
+When an archive migration changes where the replica bytes live, the serving
+process has to be replaced without dropping the listening address or any
+player connection. `RollingClipOrigin` runs each generation in its own
+independent worker process and hands whole TCP connections to the selected
+worker over a private Unix domain socket (`SCM_RIGHTS`). The same trusted
+frozen `manifest` backs every generation, so published playlists, paths and
+byte offsets stay valid forever; only the replica mapping and its
+`open_segment` callable change on a reload. The entry point uses the Python
+3.9+ standard library on POSIX and `spawn`, so the supplied `open_segment`
+must be a picklable callable that the fresh worker can import and run.
+
+```python
+from subtitle_origin import Feed, RollingClipOrigin
+
+# manifest is the same JSON-safe directory returned by Feed.freeze_clip.
+# open_segment(replica_name, local_sequence) returns a binary context
+# manager, exactly as clip_handler expects; carry any state it needs on the
+# callable instance so it survives pickling into the worker process.
+origin = RollingClipOrigin(
+    ('127.0.0.1', 8090), manifest, replicas, open_segment,
+    probe_range=(0, 77),          # closed interval inside bundle.vtt, <= 1 MiB
+    probe_timeout=10,             # seconds, integer 1..30
+)
+host, port = origin.address       # actual bound address (port 0 picks one)
+
+# Later, point the same manifest at new replica copies:
+outcome = origin.reload(new_replicas, new_open_segment)
+
+origin.close()                    # release the endpoint and all workers
+```
+
+### How a reload is decided
+
+`reload` starts a candidate worker with the new replica configuration. Before
+the candidate accepts any player connection it reads, in order, every segment
+overlapping `probe_range` from its own copies, applying the same full-length
+and SHA-256 verification and ordered replica fallback as playback. The probe
+keeps no subtitle body, so it never serves a later request; each playback
+request is verified afresh. While the probe runs, the service holds a switch
+barrier:
+
+- connections already given to the old worker keep running there, and any
+  successful response already started is never truncated;
+- new connections wait for the verdict without receiving any HTTP response.
+
+`reload` returns one of:
+
+- `applied` — the probe passed. Waiting and subsequent connections go to the
+  new worker on the same address; the old worker finishes the connections it
+  owns, exits and is reaped.
+- `unverified` — a probe segment could not be verified from any replica.
+  Everything keeps being served by the old worker; the candidate is discarded.
+- `worker-exited` — the candidate died before reaching a verdict. The old
+  worker continues; the candidate is reaped.
+- `timeout` — the candidate did not finish the probe within
+  `probe_timeout` (measured from candidate start to a complete verdict).
+- `busy` — a switch is already running, or the previous generation is still
+  draining. No third worker is started; at most two archive workers exist at
+  any time.
+
+Invalid configuration raises `ValueError` before the barrier is entered and
+never interrupts the running service. A failed reload leaves the old
+generation in place, so the operator can correct the configuration and call
+`reload` again.
+
+### Client waiting boundary
+
+At most eight new connections wait inside the service during a barrier; any
+further connection stays in the kernel listen backlog until a slot frees.
+Within that bound, every connected client that already sent a valid request
+gets exactly one response from its chosen worker over its original
+connection — the service never forces a reconnect, hands a connection to a
+failed candidate, or processes a request twice. Deployment code should keep
+concurrent new connections during a switch within eight. Clients see no HTTP
+response until the verdict, so their read timeout must cover the probe
+duration (bounded by `probe_timeout` plus scheduling); after `applied` or a
+failure verdict the connection proceeds normally without reconnecting.
+
+`close()` stops listening and reclaims every worker the service started,
+cancelling playback that has not completed; established successful responses
+already in flight on a draining worker are allowed to finish first.
+
 ## Run locally
 
 Requires Python 3.9+ and the standard library. The demo uses synthetic subtitle cues and a real HTTP server bound to an ephemeral loopback port.
