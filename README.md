@@ -186,6 +186,78 @@ failure verdict the connection proceeds normally without reconnecting.
 cancelling playback that has not completed; established successful responses
 already in flight on a draining worker are allowed to finish first.
 
+## Taking a replica offline for maintenance
+
+A physical archive copy can be taken down for maintenance without changing the
+listening address or the manifest. Declare the replica names that operations
+owns when constructing the origin:
+
+```python
+origin = RollingClipOrigin(
+    ('127.0.0.1', 8090), manifest, replicas, open_segment,
+    probe_range=(0, 77), probe_timeout=10,
+    managed_replicas=('primary',),   # 0..16 distinct legal replica names
+)
+```
+
+Names are fixed for the instance; a later `reload` may give a managed name
+different local sequence numbers (or map it onto different files), and the
+maintenance state follows the *name* across every local segment, the current
+worker, generations still draining old connections and running candidate
+probes. Replica names not listed in `managed_replicas` keep serving exactly as
+before, and the default (`managed_replicas=()`) preserves the original
+behaviour.
+
+When the archive team is ready to stop a copy, pause its name and poll until
+the copy is truly quiescent:
+
+```python
+import time
+
+state = origin.pause_replica('primary')   # 'draining' or 'drained'
+while state == 'draining':
+    time.sleep(0.2)
+    state = origin.pause_replica('primary')  # repeat call = drain query
+# state == 'drained': every admitted attempt has left open_segment / context
+# entry, read and exit (or failed to open), including attempts in old workers
+# and candidate probes; a killed callback's process has been reaped and its
+# file locks released. Only now may the physical copy be disconnected.
+
+# ...perform the maintenance...
+
+origin.resume_replica('primary')          # returns None; idempotent
+```
+
+`pause_replica` closes new admission for the name immediately. An attempt
+admitted just before the pause is allowed to finish; the status stays
+`draining` while such an attempt (including one blocked inside its context
+exit) exists, and becomes `drained` only after all of them end. `resume_replica`
+re-allows new attempts; calling it on an already-open name returns `None`.
+Pausing or resuming a name that was never declared (or an illegal name) raises
+`ValueError`; calling either entry after `close()` raises `RuntimeError`.
+
+While a name is paused, every replica attempt walks the configured order and
+skips that name *before* calling `open_segment`, trying the remaining copies
+with the same full-length and SHA-256 verification and Range semantics. A
+candidate `reload` probe likewise verifies `probe_range` only from
+maintenance-allowed copies, so a switch can succeed from a healthy backup while
+the maintained copy is down; a candidate with no verifiable allowed copy
+finishes as `unverified` and leaves the old generation in place.
+
+Players see the usual contract plus two maintenance signals:
+
+- `503` for the first requested segment when no copy could deliver it and at
+  least one candidate was skipped because its replica is paused. The player
+  should retry the same URL/Range after a short backoff (or once maintenance is
+  over); nothing unverified was sent.
+- `502` when every failure came from admitted archive attempts (corrupt or
+  unreadable copies), exactly as before.
+- A response whose success headers were already sent can still end short on a
+  later segment (fewer bytes than the promised `Content-Length`, connection
+  closed), whether the later segment failed verification or its only
+  candidates were skipped. The player should re-request the same byte range
+  and keep the verified bytes it already received.
+
 ## Coalesced clip origin
 
 When many players seek inside the same archived subtitle segment at once, a

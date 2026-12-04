@@ -1,5 +1,6 @@
 """Publish a bounded live subtitle playlist and keep its recently retired references."""
 import hashlib
+import itertools
 import multiprocessing
 import os
 import pickle
@@ -560,47 +561,95 @@ def _replica_plan(segments, replicas):
     return plan
 
 
-def fetch_segment(sequence, length, sha256, low, high, plan, open_segment):
+def _run_replica_attempt(name, local, length, sha256, low, high, open_segment):
+    """Run one replica attempt and return its verified overlap bytes.
+
+    The whole segment is read and checked for length and SHA-256 before any
+    overlap byte is returned; bytes from one replica are never concatenated
+    with another.  The reader context is always exited (and its close errors
+    swallowed) once the read/verify phase finishes, including when the exit
+    itself blocks under a test control point.  Returns ``None`` when the
+    attempt fails for any expected reason.
+    """
+    buffer = bytearray(high - low)
+    try:
+        manager = open_segment(name, local)
+        reader = manager.__enter__()
+        try:
+            digest = hashlib.sha256()
+            position = 0
+            while position < length:
+                chunk = reader.read(min(_READ_CHUNK, length - position))
+                if not chunk or len(chunk) > length - position:
+                    raise ValueError
+                digest.update(chunk)
+                inside_low = max(low, position)
+                inside_high = min(high, position + len(chunk))
+                if inside_low < inside_high:
+                    buffer[inside_low - low:inside_high - low] = \
+                        chunk[inside_low - position:inside_high - position]
+                position += len(chunk)
+            if reader.read(1):
+                raise ValueError
+            if digest.hexdigest() != sha256:
+                raise ValueError
+        finally:
+            # Release the reader for every attempt; a close failure
+            # must not invalidate already-verified bytes.
+            try:
+                manager.__exit__(None, None, None)
+            except Exception:
+                pass
+    except (OSError, ValueError, TypeError):
+        return None
+    return bytes(buffer)
+
+
+def fetch_segment_with_status(sequence, length, sha256, low, high, plan,
+                              open_segment, maintenance=None):
+    """Verify a segment from ordered replicas with maintenance admission.
+
+    Returns ``(body, maintenance_skipped)``.  ``body`` is the overlap bytes
+    of the first fully verified replica or ``None`` when every candidate
+    failed.  ``maintenance_skipped`` is true when at least one ordered
+    candidate was refused by replica maintenance *before* its
+    ``open_segment`` call (and no replica delivered).  Admission and the
+    attempt lifetime are reported to ``maintenance`` so the service can tell
+    when a paused replica's last attempt has actually ended.
+    """
+    skipped_any = False
+    for name, local in plan[sequence]:
+        if maintenance is not None and not maintenance.before_attempt(name):
+            # Maintenance closed new admission for this replica name; the
+            # attempt is never opened and the remaining order is tried.
+            skipped_any = True
+            continue
+        if maintenance is not None:
+            maintenance.attempt_started(name)
+        try:
+            body = _run_replica_attempt(
+                name, local, length, sha256, low, high, open_segment)
+        finally:
+            if maintenance is not None:
+                # The attempt boundary is the context exit (or a failed
+                # open/enter); _run_replica_attempt only returns after that.
+                maintenance.attempt_finished(name)
+        if body is not None:
+            return body, skipped_any
+    return None, skipped_any
+
+
+def fetch_segment(sequence, length, sha256, low, high, plan, open_segment,
+                  maintenance=None):
     """Fully verify a segment from one replica; return its overlap bytes.
 
     ``low``/``high`` are segment-relative, end-exclusive.  Every replica
     attempt is verified from scratch; bytes from different replicas are
     never concatenated.  Returns ``None`` when every replica fails.
     """
-    for name, local in plan[sequence]:
-        buffer = bytearray(high - low)
-        try:
-            manager = open_segment(name, local)
-            reader = manager.__enter__()
-            try:
-                digest = hashlib.sha256()
-                position = 0
-                while position < length:
-                    chunk = reader.read(min(_READ_CHUNK, length - position))
-                    if not chunk or len(chunk) > length - position:
-                        raise ValueError
-                    digest.update(chunk)
-                    inside_low = max(low, position)
-                    inside_high = min(high, position + len(chunk))
-                    if inside_low < inside_high:
-                        buffer[inside_low - low:inside_high - low] = \
-                            chunk[inside_low - position:inside_high - position]
-                    position += len(chunk)
-                if reader.read(1):
-                    raise ValueError
-                if digest.hexdigest() != sha256:
-                    raise ValueError
-            finally:
-                # Release the reader for every attempt; a close failure
-                # must not invalidate already-verified bytes.
-                try:
-                    manager.__exit__(None, None, None)
-                except Exception:
-                    pass
-        except (OSError, ValueError, TypeError):
-            continue
-        return bytes(buffer)
-    return None
+    body, _skipped = fetch_segment_with_status(
+        sequence, length, sha256, low, high, plan, open_segment, maintenance)
+    return body
 
 
 def clip_layout(segments):
@@ -628,11 +677,17 @@ def clip_playlist(clip_id, duration, first, previous_breaks, segments, offsets):
     return ('\n'.join(lines) + '\n').encode('ascii')
 
 
-def clip_handler(manifest, replicas, open_segment):
+def clip_handler(manifest, replicas, open_segment, *, maintenance=None):
     """Build a handler serving one archived subtitle clip from fixed replicas.
 
     ``open_segment(replica_name, local_sequence)`` must return a context
     manager yielding a binary reader positioned at the start of the replica.
+
+    When ``maintenance`` is a worker-side replica gate (used by
+    :class:`RollingClipOrigin`), paused replica names are skipped before
+    their open call and a first segment that only failed because candidates
+    were skipped is answered with ``503`` instead of ``502``.  Without it the
+    handler keeps the original behaviour exactly.
     """
     clip_id, duration, first, previous_breaks, segments, total = \
         _manifest_directory(manifest)
@@ -651,8 +706,9 @@ def clip_handler(manifest, replicas, open_segment):
     bundle_path = f'/clips/{clip_id}/bundle.vtt'
 
     def fetch(sequence, length, sha256, low, high):
-        return fetch_segment(sequence, length, sha256, low, high,
-                             plan, open_segment)
+        return fetch_segment_with_status(
+            sequence, length, sha256, low, high, plan, open_segment,
+            maintenance)
 
     class ClipOrigin(BaseHTTPRequestHandler):
         def _plain(self, status, body, extra=()):
@@ -715,9 +771,17 @@ def clip_handler(manifest, replicas, open_segment):
             segment_start = offsets[index]
             low = max(start, segment_start) - segment_start
             high = min(end, segment_start + length - 1) - segment_start + 1
-            body = fetch(sequence, length, sha, low, high)
+            body, maintenance_skipped = fetch(sequence, length, sha, low, high)
             if body is None:
-                self._plain(502, b'clip segment unavailable\n')
+                if maintenance_skipped:
+                    # Every candidate for the first segment was refused by
+                    # replica maintenance (or the allowed ones failed too,
+                    # but at least one was skipped): the player may retry
+                    # after maintenance ends.
+                    self._plain(503, b'clip replica under maintenance\n',
+                                (('Retry-After', '1'),))
+                else:
+                    self._plain(502, b'clip segment unavailable\n')
                 return
 
             self.send_response(206 if ranged else 200)
@@ -735,10 +799,12 @@ def clip_handler(manifest, replicas, open_segment):
                     segment_start = offsets[index]
                     low = max(start, segment_start) - segment_start
                     high = min(end, segment_start + length - 1) - segment_start + 1
-                    body = fetch(sequence, length, sha, low, high)
+                    body, _skipped = fetch(sequence, length, sha, low, high)
                     if body is None:
                         # Successful headers are already out; stop short rather
-                        # than emit bytes from an unverified segment.
+                        # than emit bytes from an unverified (or skipped)
+                        # segment.  The player sees fewer bytes than the
+                        # promised Content-Length and retries the range.
                         self.close_connection = True
                         return
                     self.wfile.write(body)
@@ -771,20 +837,22 @@ def _validate_probe_range(probe_range, total):
     return start, end
 
 
-def _run_probe(segments, offsets, plan, open_segment, probe_start, probe_end):
+def _run_probe(segments, offsets, plan, open_segment, probe_start, probe_end,
+               maintenance=None):
     """Verify every segment overlapping the probe range from its own config.
 
     Each touched segment is read in full and its length plus SHA-256 checked
     exactly as a playback request would, walking the ordered replica choices
-    per segment.  No verified bytes are retained: only the boolean outcome is
-    returned, so a successful probe can never serve later playback requests.
+    per segment and honoring the same maintenance admission.  No verified
+    bytes are retained: only the boolean outcome is returned, so a successful
+    probe can never serve later playback requests.
     """
     for index, (sequence, length, sha256, _flag) in enumerate(segments):
         segment_start = offsets[index]
         if segment_start > probe_end or segment_start + length - 1 < probe_start:
             continue
         body = fetch_segment(sequence, length, sha256, 0, length,
-                             plan, open_segment)
+                             plan, open_segment, maintenance)
         if body is None:
             return False
     return True
@@ -799,10 +867,52 @@ class _WorkerHTTPRequestHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _build_worker_handler(manifest, replicas, open_segment):
+class _WorkerMaintenance:
+    """Worker-side replica maintenance gate and attempt lifetime reporter.
+
+    The paused name set is pushed from the parent over the control pipe (and
+    seeded from the origin's current state when the worker is spawned), so the
+    same rule covers playback handler threads and the candidate probe running
+    in the worker main thread.  Attempts for names the origin manages are
+    announced to the parent before ``open_segment`` and closed after the
+    context exits, which is what lets ``pause_replica`` report
+    ``draining``/``drained`` across every worker generation.
+    """
+
+    def __init__(self, managed_names, paused_names, send_control):
+        self._managed = frozenset(managed_names)
+        self._paused = frozenset(paused_names)
+        self._lock = threading.Lock()
+        self._send_control = send_control
+
+    def apply_paused(self, names):
+        with self._lock:
+            self._paused = frozenset(names)
+
+    def before_attempt(self, name):
+        """Return whether this replica attempt may be admitted.
+
+        The decision is taken immediately before the caller invokes
+        ``open_segment``; an attempt admitted here stays allowed even if a
+        pause command arrives while its callback is running.
+        """
+        with self._lock:
+            return name not in self._paused
+
+    def attempt_started(self, name):
+        if name in self._managed:
+            self._send_control(('attempt-begin', name))
+
+    def attempt_finished(self, name):
+        if name in self._managed:
+            self._send_control(('attempt-end', name))
+
+
+def _build_worker_handler(manifest, replicas, open_segment, maintenance):
     # Reuse the exact playback contract (routes, ranges, verification,
-    # fallback, 502 and short responses) inside every worker generation.
-    handler_type = clip_handler(manifest, replicas, open_segment)
+    # fallback, 502/503 and short responses) inside every worker generation.
+    handler_type = clip_handler(manifest, replicas, open_segment,
+                                maintenance=maintenance)
 
     class _Handler(_WorkerHTTPRequestHandler, handler_type):
         pass
@@ -875,8 +985,44 @@ class _FdStreamServer(socketserver.ThreadingMixIn, socketserver.BaseServer):
 
 
 def _worker_main(manifest, replicas, open_segment, probe_start, probe_end,
-                 do_probe, channel_path, control_pipe):
+                 do_probe, channel_path, control_pipe,
+                 managed_names=(), initial_paused=()):
     """Entry point for a spawned archive worker process."""
+    send_lock = threading.Lock()
+
+    def send_control(message):
+        # Handler threads report attempt lifecycle while the main thread
+        # reports verdicts; serialize writes to the one control pipe.
+        with send_lock:
+            try:
+                control_pipe.send(message)
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    drain_event = threading.Event()
+    maintenance = _WorkerMaintenance(managed_names, initial_paused, send_control)
+
+    def control_reader():
+        # One receiver for parent commands for the whole worker lifetime, so
+        # maintenance updates arrive even while the main thread is running a
+        # probe or while a generation is draining its held connections.  The
+        # drain command only stops new fd acceptance; maintenance commands keep
+        # being applied to the in-flight requests of a draining worker.
+        while True:
+            try:
+                command = control_pipe.recv()
+            except (EOFError, OSError):
+                drain_event.set()
+                return
+            if isinstance(command, tuple) and command and command[0] == 'maint':
+                maintenance.apply_paused(command[1])
+            elif command == 'drain':
+                drain_event.set()
+
+    control_thread = threading.Thread(
+        target=control_reader, name='rolling-worker-control', daemon=True)
+    control_thread.start()
+
     try:
         clip_id, duration, first, previous_breaks, segments, _total = \
             _manifest_directory(manifest)
@@ -896,19 +1042,22 @@ def _worker_main(manifest, replicas, open_segment, probe_start, probe_end,
         if do_probe:
             # No player connection is accepted until the probe completes.
             ready = _run_probe(segments, offsets, plan, open_segment,
-                               probe_start, probe_end)
+                               probe_start, probe_end, maintenance)
             if not ready:
                 # The parent only connects after a successful verdict, so the
                 # listening socket is simply abandoned on a failed probe.
-                control_pipe.send(('probe-result', False))
-                control_pipe.close()
+                send_control(('probe-result', False))
+                try:
+                    control_pipe.close()
+                except OSError:
+                    pass
                 channel.close()
                 return
 
         # Probe passed (or this is the initial worker); report the verdict
         # before blocking on accept so the parent knows it may connect.
-        control_pipe.send(('ready' if not do_probe else 'probe-result',
-                           None if not do_probe else True))
+        send_control(('ready' if not do_probe else 'probe-result',
+                      None if not do_probe else True))
 
         # Block until the parent's fd channel connects; accept in a loop so a
         # transient unnamed connection from the multiprocessing resource
@@ -927,40 +1076,31 @@ def _worker_main(manifest, replicas, open_segment, probe_start, probe_end,
                 candidate.close()
         channel.close()
 
-        handler_type = _build_worker_handler(manifest, replicas, open_segment)
+        handler_type = _build_worker_handler(
+            manifest, replicas, open_segment, maintenance)
         server = _FdStreamServer(handler_type)
 
         # The main thread owns recvmsg on the fd channel; each forwarded
         # connection is then handed to ThreadingMixIn for its own handler
-        # thread.  The control pipe is polled in the same loop so a drain
-        # command is noticed without a second receiver on the fd channel.
-        draining = False
-        control_fd = control_pipe.fileno()
-        while not draining:
-            readable, _, _ = select.select(
-                [connection, control_fd], [], [])
-            if control_fd in readable:
-                try:
-                    command = control_pipe.recv()
-                except (EOFError, OSError):
-                    break
-                if command == 'drain':
-                    draining = True
-                    break
-            if connection in readable:
-                try:
-                    message, ancillary, _flags, _addr = connection.recvmsg(
-                        1, socket.CMSG_LEN(struct.calcsize('i')))
-                except OSError:
-                    break
-                if not message:
-                    break
-                for _level, _kind, data in ancillary:
-                    (file_descriptor,) = struct.unpack('i', data)
-                    # The front HTTP server accepted this in non-blocking mode;
-                    # the worker's synchronous handler needs a blocking socket.
-                    os.set_blocking(file_descriptor, True)
-                    server.handle_fd(file_descriptor)
+        # thread.  Drain/maintenance commands arrive on the control pipe and
+        # are consumed by the control reader thread.
+        while not drain_event.is_set():
+            readable, _, _ = select.select([connection], [], [], 0.25)
+            if connection not in readable:
+                continue
+            try:
+                message, ancillary, _flags, _addr = connection.recvmsg(
+                    1, socket.CMSG_LEN(struct.calcsize('i')))
+            except OSError:
+                break
+            if not message:
+                break
+            for _level, _kind, data in ancillary:
+                (file_descriptor,) = struct.unpack('i', data)
+                # The front HTTP server accepted this in non-blocking mode;
+                # the worker's synchronous handler needs a blocking socket.
+                os.set_blocking(file_descriptor, True)
+                server.handle_fd(file_descriptor)
 
         # Stop taking new connections and wait for every handed connection to
         # finish its in-flight response before the process exits.
@@ -969,25 +1109,68 @@ def _worker_main(manifest, replicas, open_segment, probe_start, probe_end,
             connection.close()
         except OSError:
             pass
-        control_pipe.close()
-    except Exception:
         try:
-            control_pipe.send(('error', repr(sys.exc_info()[1])))
             control_pipe.close()
-        except Exception:
+        except OSError:
             pass
+    except Exception:
+        send_control(('error', repr(sys.exc_info()[1])))
+        try:
+            control_pipe.close()
+        except OSError:
+            pass
+
+
+_WORKER_SERIAL = itertools.count(1)
 
 
 class _WorkerHandle:
     """A spawned worker plus its private fd-passing channel."""
 
-    def __init__(self, process, control_pipe, channel, directory):
+    def __init__(self, process, control_pipe, channel, directory,
+                 on_attempt=None):
+        self.key = f'worker-{next(_WORKER_SERIAL)}'
         self.process = process
         self.control_pipe = control_pipe
         self.channel = channel
         self.directory = directory
         self.draining = False
         self.reaped = False
+        self._send_lock = threading.Lock()
+        self._reclaim_lock = threading.Lock()
+        self._verdict_event = threading.Event()
+        self._verdict = None
+        self._on_attempt = on_attempt
+        # The parent-side reader owns recv on the control pipe for the whole
+        # worker lifetime: verdicts wake startup/probe waiters, while attempt
+        # lifecycle messages update the origin's maintenance accounting.
+        self._control_reader = threading.Thread(
+            target=self._read_control, name=f'control-{self.key}', daemon=True)
+        self._control_reader.start()
+
+    def _read_control(self):
+        while True:
+            try:
+                message = self.control_pipe.recv()
+            except (EOFError, OSError):
+                self._verdict_event.set()
+                return
+            kind = message[0] if isinstance(message, tuple) and message else None
+            if kind in ('ready', 'probe-result', 'error'):
+                self._verdict = message
+                self._verdict_event.set()
+            elif kind == 'attempt-begin' and self._on_attempt is not None:
+                self._on_attempt(self.key, message[1], 1)
+            elif kind == 'attempt-end' and self._on_attempt is not None:
+                self._on_attempt(self.key, message[1], -1)
+
+    def send_control(self, message):
+        with self._send_lock:
+            try:
+                self.control_pipe.send(message)
+                return True
+            except (BrokenPipeError, OSError, ValueError):
+                return False
 
     def pass_fd(self, file_descriptor):
         self.channel.sendmsg(
@@ -996,32 +1179,33 @@ class _WorkerHandle:
 
     def request_drain(self):
         self.draining = True
-        try:
-            self.control_pipe.send('drain')
-        except (BrokenPipeError, OSError):
-            pass
+        self.send_control('drain')
 
     def reclaim(self, *, kill=False):
-        if self.reaped:
-            return
-        self.reaped = True
-        if kill and self.process.is_alive():
-            self.process.terminate()
-            self.process.join(5)
-            if self.process.is_alive():
-                self.process.kill()
-                self.process.join(5)
-        else:
-            self.process.join(30)
-            if self.process.is_alive():
+        with self._reclaim_lock:
+            if self.reaped:
+                return
+            self.reaped = True
+            if kill and self.process.is_alive():
                 self.process.terminate()
                 self.process.join(5)
-        for closer in (self.control_pipe, self.channel):
-            try:
-                closer.close()
-            except OSError:
-                pass
-        shutil.rmtree(self.directory, ignore_errors=True)
+                if self.process.is_alive():
+                    self.process.kill()
+                    self.process.join(5)
+            else:
+                self.process.join(30)
+                if self.process.is_alive():
+                    self.process.terminate()
+                    self.process.join(5)
+            # The process exit closed its control end, so the reader has reached
+            # EOF; make sure it is done before the pipe fd is closed underneath it.
+            self._control_reader.join(2)
+            for closer in (self.control_pipe, self.channel):
+                try:
+                    closer.close()
+                except OSError:
+                    pass
+            shutil.rmtree(self.directory, ignore_errors=True)
 
 
 class _RollingFrontServer(ThreadingHTTPServer):
@@ -1069,6 +1253,123 @@ class _RollingFrontServer(ThreadingHTTPServer):
         pass
 
 
+class _ReplicaMaintenanceRegistry:
+    """Parent authority for managed replica names and drain accounting.
+
+    The fixed set of managed names is validated at construction.  Pause state
+    is keyed by replica *name* (so it covers every local sequence and every
+    worker generation); active-attempt counts are keyed by worker handle so a
+    worker that exits (including being killed after a probe timeout) can have
+    its outstanding attempts reconciled only after the process is reaped.
+    """
+
+    MAX_MANAGED = 16
+
+    def __init__(self, names):
+        self._names = tuple(names)
+        self._managed = frozenset(self._names)
+        self._lock = threading.Condition()
+        self._paused = set()
+        self._active = {}   # worker key -> {replica name: active attempts}
+
+    @property
+    def names(self):
+        return self._names
+
+    def validate(self, name):
+        if not isinstance(name, str) or _CLIP_NAME.fullmatch(name) is None:
+            raise ValueError('invalid replica name')
+        if name not in self._managed:
+            raise ValueError('replica is not managed by this rolling origin')
+        return name
+
+    def snapshot(self):
+        """Current paused names in the fixed construction order."""
+        with self._lock:
+            return tuple(name for name in self._names if name in self._paused)
+
+    def pause(self, name):
+        """Mark ``name`` paused and report the immediate drain state."""
+        with self._lock:
+            self._paused.add(name)
+            draining = self._count_locked(name) > 0
+            self._lock.notify_all()
+        return 'draining' if draining else 'drained'
+
+    def resume(self, name):
+        with self._lock:
+            self._paused.discard(name)
+            self._lock.notify_all()
+
+    def is_paused(self, name):
+        with self._lock:
+            return name in self._paused
+
+    def begin(self, worker_key, name):
+        if name not in self._managed:
+            return
+        with self._lock:
+            counts = self._active.setdefault(worker_key, {})
+            counts[name] = counts.get(name, 0) + 1
+            self._lock.notify_all()
+
+    def end(self, worker_key, name):
+        if name not in self._managed:
+            return
+        with self._lock:
+            counts = self._active.get(worker_key)
+            if counts is not None:
+                remaining = counts.get(name, 0) - 1
+                if remaining > 0:
+                    counts[name] = remaining
+                else:
+                    counts.pop(name, None)
+                if not counts:
+                    self._active.pop(worker_key, None)
+            self._lock.notify_all()
+
+    def forget_worker(self, worker_key):
+        """Drop every attempt attributed to a reaped worker process."""
+        with self._lock:
+            self._active.pop(worker_key, None)
+            self._lock.notify_all()
+
+    def active_count(self, name):
+        with self._lock:
+            return self._count_locked(name)
+
+    def wait_drained(self, name, timeout=15.0):
+        """Test/operator helper: wait until a paused name has no attempts."""
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            while self._count_locked(name) > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._lock.wait(min(0.1, remaining))
+            return True
+
+    def _count_locked(self, name):
+        return sum(counts.get(name, 0) for counts in self._active.values())
+
+
+def _validate_managed_replicas(managed_replicas):
+    if not isinstance(managed_replicas, (list, tuple)):
+        raise ValueError('managed_replicas must be a list or tuple')
+    if not 0 <= len(managed_replicas) <= _ReplicaMaintenanceRegistry.MAX_MANAGED:
+        raise ValueError('managed_replicas must hold 0 to 16 replica names')
+    names = []
+    seen = set()
+    for name in managed_replicas:
+        if not isinstance(name, str) or _CLIP_NAME.fullmatch(name) is None:
+            raise ValueError('invalid managed replica name')
+        if name in seen:
+            raise ValueError('managed replica names must be distinct')
+        seen.add(name)
+        names.append(name)
+    return tuple(names)
+
+
 class RollingClipOrigin:
     """A clip origin whose archive worker can be hot-swapped on one address.
 
@@ -1080,7 +1381,7 @@ class RollingClipOrigin:
     """
 
     def __init__(self, address, manifest, replicas, open_segment, *,
-                 probe_range, probe_timeout=10):
+                 probe_range, probe_timeout=10, managed_replicas=()):
         if (not isinstance(address, tuple) or len(address) != 2
                 or not isinstance(address[0], str)
                 or type(address[1]) is not int
@@ -1095,6 +1396,7 @@ class RollingClipOrigin:
         if type(probe_timeout) is not int or not 1 <= probe_timeout <= 30:
             raise ValueError('probe_timeout must be an integer from 1 to 30')
         probe_start, probe_end = _validate_probe_range(probe_range, total)
+        managed_names = _validate_managed_replicas(managed_replicas)
 
         self._manifest = manifest
         self._segments = segments
@@ -1104,6 +1406,10 @@ class RollingClipOrigin:
         self._ctx = multiprocessing.get_context('spawn')
         self._condition = threading.Condition()
         self._slots = threading.BoundedSemaphore(_ROLLING_MAX_WAITERS)
+        self._maintenance = _ReplicaMaintenanceRegistry(managed_names)
+        self._workers = set()
+        self._workers_lock = threading.Lock()
+        self._maint_push_lock = threading.Lock()
         self._active = None
         self._draining = set()
         self._switching = False
@@ -1126,12 +1432,74 @@ class RollingClipOrigin:
         except Exception:
             self._http.server_close()
             if worker is not None:
-                worker.reclaim(kill=True)
+                self._reclaim_worker(worker, kill=True)
             raise
 
     @property
     def address(self):
         return self._http.server_address
+
+    # ------------------------------------------------------- replica maintenance
+    def pause_replica(self, name):
+        """Close new read admission for a managed replica name.
+
+        Returns ``'draining'`` while any admitted attempt for the name is still
+        inside ``open_segment``, context entry/read/exit (across the active
+        worker, draining generations or a candidate probe), and ``'drained'``
+        once the name is paused and every such attempt has ended.  Repeating
+        the call while paused is a drain-status query.
+        """
+        self._maintenance.validate(name)
+        with self._condition:
+            if self._closed:
+                raise RuntimeError('the rolling origin is closed')
+        status = self._maintenance.pause(name)
+        self._push_maintenance()
+        return status
+
+    def resume_replica(self, name):
+        """Re-allow new attempts for a paused managed replica name.
+
+        Returns ``None``; resuming a name that is not paused is also ``None``.
+        """
+        self._maintenance.validate(name)
+        with self._condition:
+            if self._closed:
+                raise RuntimeError('the rolling origin is closed')
+        self._maintenance.resume(name)
+        self._push_maintenance()
+        return None
+
+    def _on_worker_attempt(self, worker_key, name, delta):
+        if delta > 0:
+            self._maintenance.begin(worker_key, name)
+        else:
+            self._maintenance.end(worker_key, name)
+
+    def _push_maintenance(self):
+        # Serialize full-snapshot pushes so a pause/resume racing a worker
+        # spawn cannot have an older snapshot land after a newer one.
+        with self._maint_push_lock:
+            snapshot = self._maintenance.snapshot()
+            with self._workers_lock:
+                workers = list(self._workers)
+            for worker in workers:
+                worker.send_control(('maint', snapshot))
+
+    def _register_worker(self, worker):
+        with self._workers_lock:
+            self._workers.add(worker)
+
+    def _discard_worker(self, worker):
+        with self._workers_lock:
+            self._workers.discard(worker)
+        # The process has been joined by reclaim(); only now may its
+        # outstanding attempts be considered finished and their resources gone.
+        self._maintenance.forget_worker(worker.key)
+
+    def _reclaim_worker(self, worker, *, kill=False):
+        worker.reclaim(kill=kill)
+        self._discard_worker(worker)
 
     @staticmethod
     def _check_picklable(open_segment):
@@ -1153,7 +1521,8 @@ class RollingClipOrigin:
             target=_worker_main,
             args=(self._manifest, replicas, open_segment,
                   self._probe_start, self._probe_end, do_probe,
-                  channel_path, child_pipe),
+                  channel_path, child_pipe,
+                  self._maintenance.names, self._maintenance.snapshot()),
             daemon=True)
         process.start()
         child_pipe.close()
@@ -1162,29 +1531,30 @@ class RollingClipOrigin:
         # it apart from the multiprocessing resource tracker's unnamed probe.
         client_path = os.path.join(directory, 'parent.sock')
         channel.bind(client_path)
-        return _WorkerHandle(process, parent_pipe, channel, directory), channel_path
+        worker = _WorkerHandle(
+            process, parent_pipe, channel, directory,
+            on_attempt=self._on_worker_attempt)
+        self._register_worker(worker)
+        # The spawn arguments carry the snapshot taken at call time; push the
+        # current one again so a pause that landed during process startup is
+        # not missed (the push lock orders it after any concurrent pause push).
+        self._push_maintenance()
+        return worker, channel_path
 
     def _await_startup(self, worker):
         """Wait for the initial worker (no probe) to become ready."""
         deadline = time.monotonic() + 60
         while True:
-            if worker.control_pipe.poll(0.1):
-                try:
-                    message = worker.control_pipe.recv()
-                except EOFError:
-                    worker.reclaim(kill=True)
-                    raise RuntimeError(
-                        'initial archive worker exited before startup')
-                if message[0] == 'ready':
+            if worker._verdict_event.wait(0.1):
+                message = worker._verdict
+                if message is not None and message[0] == 'ready':
                     return
-                if message[0] == 'error':
-                    worker.reclaim(kill=True)
+                if message is not None and message[0] == 'error':
                     raise RuntimeError('initial archive worker failed to start')
+                raise RuntimeError('initial archive worker exited before startup')
             if not worker.process.is_alive():
-                worker.reclaim(kill=True)
                 raise RuntimeError('initial archive worker exited before startup')
             if time.monotonic() > deadline:
-                worker.reclaim(kill=True)
                 raise RuntimeError('timed out waiting for the archive worker')
 
     @staticmethod
@@ -1256,7 +1626,7 @@ class RollingClipOrigin:
                 except OSError:
                     # A verified candidate whose channel cannot be reached must
                     # not become active; discard it and keep the old generation.
-                    candidate.reclaim(kill=True)
+                    self._reclaim_worker(candidate, kill=True)
                     candidate = None
                     outcome = 'worker-exited'
                 else:
@@ -1275,7 +1645,9 @@ class RollingClipOrigin:
                 self._switching = False
                 self._condition.notify_all()
             if candidate is not None:
-                candidate.reclaim(kill=True)
+                # Reclaim (and reconcile attempt accounting) only after the
+                # candidate process has been joined and its resources released.
+                self._reclaim_worker(candidate, kill=True)
         return outcome
 
     def _await_probe(self, candidate):
@@ -1283,27 +1655,25 @@ class RollingClipOrigin:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                candidate.reclaim(kill=True)
+                # The caller reclaims the candidate immediately on return, so
+                # the blocked probe (and any replica callback holding a
+                # resource) is stopped before 'timeout' is reported.
                 return 'timeout'
-            if candidate.control_pipe.poll(min(0.1, remaining)):
-                try:
-                    message = candidate.control_pipe.recv()
-                except EOFError:
-                    candidate.reclaim(kill=True)
+            if candidate._verdict_event.wait(min(0.1, remaining)):
+                message = candidate._verdict
+                if message is None:
                     return 'worker-exited'
                 if message[0] == 'probe-result':
                     return 'applied' if message[1] else 'unverified'
                 if message[0] == 'error':
-                    candidate.reclaim(kill=True)
                     return 'worker-exited'
             if not candidate.process.is_alive():
-                candidate.reclaim(kill=True)
                 return 'worker-exited'
 
     def _reap(self, worker):
         # The worker exits once every connection it owned has drained; reclaim
         # joins it and removes its private channel directory.
-        worker.reclaim()
+        self._reclaim_worker(worker)
         with self._condition:
             self._draining.discard(worker)
             self._condition.notify_all()
@@ -1325,9 +1695,9 @@ class RollingClipOrigin:
             self._draining.clear()
             self._active = None
         for worker in workers:
-            worker.reclaim(kill=True)
+            self._reclaim_worker(worker, kill=True)
         if active is not None:
-            active.reclaim(kill=True)
+            self._reclaim_worker(active, kill=True)
 
 
 # --------------------------------------------------- coalesced clip origin
