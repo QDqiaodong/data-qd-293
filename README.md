@@ -186,6 +186,92 @@ failure verdict the connection proceeds normally without reconnecting.
 cancelling playback that has not completed; established successful responses
 already in flight on a draining worker are allowed to finish first.
 
+## Coalesced clip origin
+
+When many players seek inside the same archived subtitle segment at once, a
+plain `clip_handler` opens its own replica copy and reads the whole segment
+for every request, multiplying object-store traffic for one popular clip.
+`CoalescedClipOrigin` keeps the same trusted directory, replica mapping and
+`open_segment` callback, but merges those concurrent reads: requests that
+start waiting for one segment while its first verification round is still
+running join a single shared batch and are served from one verified read.
+
+The manifest still comes from `Feed.freeze_clip`; the playlist,
+`bundle.vtt` paths, byte view, single-Range rule and successful response
+fields are identical to `clip_handler`, and `Feed`, `clip_handler` and
+`RollingClipOrigin` keep their existing behavior.
+
+```python
+from http.server import ThreadingHTTPServer
+from subtitle_origin import CoalescedClipOrigin
+
+# manifest: the JSON-safe directory from Feed.freeze_clip.
+# replicas: ordered (replica_name, local_sequence) choices per sequence.
+# open_segment(name, local): a binary context manager, as clip_handler uses.
+origin = CoalescedClipOrigin(
+    manifest, replicas, open_segment,
+    read_limit=2,       # at most 1..4 concurrent replica open/read operations
+    request_limit=8,    # at most 1..16 accepted body requests in flight
+)
+http = ThreadingHTTPServer(('127.0.0.1', 8090), origin.handler)
+http.serve_forever()
+```
+
+`read_limit` bounds replica open/read operations across the whole instance:
+every opened replica holds one slot from the `open_segment` call until its
+context exits, and a replica is never opened once a batch has no waiter.
+Verified bytes are spooled to a private temporary file (never held whole in
+Python memory) and delivered to every member in bounded blocks, so eight
+near-whole-segment ranges of a 1 MiB fragment share one read with a small,
+bounded heap footprint; the spool is released when the batch ends. Each
+request still waits on its own budget.
+
+### Wait budget and status codes
+
+A body request may carry `X-Archive-Wait-Ms`, a decimal integer from 1 to
+30000 (default 5000). Each intersected segment gets its own fresh budget
+measured on a monotonic clock, covering the wait for a read slot and any
+shared or supplementary verification; time spent sending earlier segments is
+never deducted. Judgement order is Range first, then the wait budget, then
+the request quota. Playlists, 404s and invalid Ranges never touch the
+archive and never consume a body request slot.
+
+- `200`/`206` — the requested verified bytes. Headers are sent only after the
+  first segment verifies, with the full original `Content-Length`.
+- `400` — a repeated or malformed `X-Archive-Wait-Ms`; no replica is opened.
+- `416` — an unsatisfiable Range; no replica is opened.
+- `502` — every available replica of the first needed segment failed
+  verification while the request was still waiting.
+- `503` — all `request_limit` body slots are taken. The request is refused
+  immediately and opens no replica; retry it later (with backoff) once other
+  requests finish, since slots are released as soon as a request completes.
+- `504` — this request's own wait budget expired before successful headers
+  were sent. One request timing out never cancels other requests on the same
+  segment; retry the same Range later.
+
+If a later segment fails or times out after successful headers were already
+sent, the already delivered bytes and the original `Content-Length` are kept
+and the connection is then closed, so the player sees a response shorter than
+promised. A failed or timed-out segment never emits unverified bytes.
+
+### Player retry guidance
+
+- On `503`, retry the same request after a short backoff; it only means the
+  instance was momentarily at its request capacity and nothing was read.
+- On `504`, retry the same byte Range; the archive may simply have been slow
+  for this request's budget while other requests continued unaffected.
+- On a short response (fewer bytes than `Content-Length`, connection closed),
+  re-request the same Range to resume from the missing segment; verified
+  bytes already received are safe to keep.
+- On `502`, do not hammer the same clip immediately: every replica failed
+  verification. Treat it as a data/availability problem and retry after the
+  deployment has corrected the replica contents.
+
+`origin.waiting_for(sequence)` reports how many HTTP requests are still
+waiting for that segment's verified delivery (queued or in a reading batch,
+excluding any that already got a result or timed out), so a deployment can
+compare player demand against the archive's actual read volume.
+
 ## Run locally
 
 Requires Python 3.9+ and the standard library. The demo uses synthetic subtitle cues and a real HTTP server bound to an ephemeral loopback port.

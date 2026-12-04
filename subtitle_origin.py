@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1327,3 +1328,490 @@ class RollingClipOrigin:
             worker.reclaim(kill=True)
         if active is not None:
             active.reclaim(kill=True)
+
+
+# --------------------------------------------------- coalesced clip origin
+_COALESCED_WAIT_DEFAULT_MS = 5000
+_COALESCED_WAIT_MIN_MS = 1
+_COALESCED_WAIT_MAX_MS = 30000
+_COALESCED_READ_LIMIT_MIN = 1
+_COALESCED_READ_LIMIT_MAX = 4
+_COALESCED_REQUEST_LIMIT_MIN = 1
+_COALESCED_REQUEST_LIMIT_MAX = 16
+
+
+class _CoalescedMember:
+    """One HTTP request's stake in one segment of a shared batch."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+
+
+def _verify_round(sequence, length, sha256, plan, open_segment, read_slots,
+                  has_waiter, spool):
+    """Run one whole-segment verification round, streaming into ``spool``.
+
+    Mirrors :func:`fetch_segment`'s ordered replica fallback, non-seek
+    short-read rules and close conventions, but never builds a per-request
+    copy of the segment: every byte read is streamed into the batch's private
+    spool.  A read slot is held for the whole life of every opened replica and
+    released again as soon as its context exits, so another segment can take
+    it between attempts.  No replica is opened once the batch has no waiter.
+    Returns ``True`` only when the full length and the SHA-256 digest match.
+    """
+    for name, local in plan[sequence]:
+        while True:
+            if not has_waiter():
+                return False
+            if read_slots.acquire(timeout=0.25):
+                break
+        try:
+            manager = open_segment(name, local)
+            reader = manager.__enter__()
+            ok = True
+            try:
+                digest = hashlib.sha256()
+                position = 0
+                while position < length:
+                    chunk = reader.read(min(_READ_CHUNK, length - position))
+                    if not chunk or len(chunk) > length - position:
+                        ok = False
+                        break
+                    digest.update(chunk)
+                    spool.write(chunk)
+                    position += len(chunk)
+                if ok and (reader.read(1) or digest.hexdigest() != sha256):
+                    ok = False
+            finally:
+                # Release the reader for every attempt, exactly as the plain
+                # clip handler does; a close failure never spoils verified data.
+                try:
+                    manager.__exit__(None, None, None)
+                except Exception:
+                    pass
+        except (OSError, ValueError, TypeError):
+            ok = False
+        finally:
+            read_slots.release()
+        if not ok:
+            spool.seek(0)
+            spool.truncate()
+            continue
+        spool.flush()
+        return True
+    return False
+
+
+class _CoalescedBatch:
+    """One shared first-round verification of one segment.
+
+    Every request that starts waiting for ``sequence`` while the round is
+    still running becomes a member.  Verified bytes live in a private spool
+    file that members read in bounded chunks; the spool is released once the
+    last member (or post-verdict streamer) leaves.
+    """
+
+    def __init__(self, sequence, length, sha256, plan, open_segment,
+                 read_slots, spool_dir):
+        self.sequence = sequence
+        self._length = length
+        self._sha256 = sha256
+        self._plan = plan
+        self._open_segment = open_segment
+        self._read_slots = read_slots
+        self._condition = threading.Condition()
+        self._members = set()       # requests still awaiting the verdict
+        self._streamers = set()     # requests delivering verified spool bytes
+        self._state = 'RUNNING'     # RUNNING | VERIFIED | FAILED | ABANDONED
+        self._reader_done = False
+        self._spool = tempfile.NamedTemporaryFile(
+            prefix=f'coalesced-{sequence}-', dir=spool_dir, delete=False)
+        self._spool_path = self._spool.name
+        self._closed = False
+
+    def start(self):
+        thread = threading.Thread(target=self._run,
+                                  name=f'coalesced-read-{self.sequence}',
+                                  daemon=True)
+        thread.start()
+
+    def is_running(self):
+        with self._condition:
+            return self._state == 'RUNNING'
+
+    def pending_count(self):
+        with self._condition:
+            return len(self._members)
+
+    def attach(self, member):
+        with self._condition:
+            self._members.add(member)
+            self._condition.notify_all()
+
+    def join(self, member):
+        """Wait on this request's own deadline; return its private verdict."""
+        deadline = member.deadline
+        with self._condition:
+            while self._state == 'RUNNING':
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return 'TIMEOUT'
+                self._condition.wait(min(0.25, remaining))
+            if self._state == 'VERIFIED':
+                # The verdict is delivered: this request is no longer waiting,
+                # but its spool bytes must stay available while it streams.
+                self._members.discard(member)
+                self._streamers.add(member)
+                return 'VERIFIED'
+            return 'FAILED'
+
+    def end_segment(self, member, streamed):
+        reap = None
+        with self._condition:
+            self._members.discard(member)
+            if streamed:
+                self._streamers.discard(member)
+            if not self._members and self._state == 'RUNNING':
+                # The last waiter left before any verdict: the reader may
+                # finish the replica it already entered, but opens no more.
+                self._state = 'ABANDONED'
+            self._condition.notify_all()
+            reap = self._take_reap_target_locked()
+        if reap is not None:
+            self._close_spool(*reap)
+
+    def stream_verified(self, write, low, high):
+        """Deliver the verified ``[low, high)`` slice in bounded chunks.
+
+        Only one :data:`_READ_CHUNK` block exists at a time, no matter how
+        many requests stream from the same spool concurrently; each uses
+        positional :func:`os.pread` so no shared seek position is needed.
+        """
+        remaining = high - low
+        position = low
+        descriptor = self._spool.fileno()
+        while remaining:
+            count = min(_READ_CHUNK, remaining)
+            chunk = os.pread(descriptor, count, position)
+            if not chunk:
+                raise OSError('verified spool ended before the requested range')
+            write(chunk)
+            position += len(chunk)
+            remaining -= len(chunk)
+
+    def _run(self):
+        def has_waiter():
+            with self._condition:
+                return bool(self._members)
+
+        try:
+            verified = _verify_round(
+                self.sequence, self._length, self._sha256, self._plan,
+                self._open_segment, self._read_slots, has_waiter, self._spool)
+        except Exception:
+            verified = False
+        reap = None
+        with self._condition:
+            if self._state == 'RUNNING':
+                self._state = 'VERIFIED' if verified else 'FAILED'
+            self._reader_done = True
+            self._condition.notify_all()
+            reap = self._take_reap_target_locked()
+        if reap is not None:
+            self._close_spool(*reap)
+
+    def _take_reap_target_locked(self):
+        """Claim the spool for closing only when it is safe to do so.
+
+        The reader must have fully exited and no waiter or streamer may
+        remain.  A timed-out waiter therefore cannot close a spool that a
+        still-running (and possibly parked) reader is about to write to.
+        """
+        if (self._reader_done and not self._members and not self._streamers
+                and not self._closed):
+            self._closed = True
+            return self._spool, self._spool_path
+        return None
+
+    @staticmethod
+    def _close_spool(spool, path):
+        try:
+            spool.close()
+        finally:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+class _SegmentCoordinator:
+    """Owns the currently open batch for one clip sequence."""
+
+    def __init__(self, sequence, length, sha256, plan, open_segment,
+                 read_slots, spool_dir):
+        self._lock = threading.Lock()
+        self._active = None
+        self._sequence = sequence
+        self._length = length
+        self._sha256 = sha256
+        self._plan = plan
+        self._open_segment = open_segment
+        self._read_slots = read_slots
+        self._spool_dir = spool_dir
+
+    def begin(self, member):
+        with self._lock:
+            batch = self._active
+            if batch is not None and batch.is_running():
+                # The first round has no verdict yet: join the shared batch
+                # instead of opening another replica for this sequence.
+                batch.attach(member)
+                return batch
+            # A verdict already settled the previous batch (or none exists).
+            # A request that starts waiting now belongs to its own batch and
+            # must be verified afresh; batch bodies are never reused.
+            batch = _CoalescedBatch(
+                self._sequence, self._length, self._sha256, self._plan,
+                self._open_segment, self._read_slots, self._spool_dir)
+            batch.attach(member)
+            batch.start()
+            self._active = batch
+            return batch
+
+    def waiting_count(self):
+        with self._lock:
+            batch = self._active
+        if batch is None:
+            return 0
+        return batch.pending_count()
+
+
+class CoalescedClipOrigin:
+    """A clip origin that coalesces concurrent archive reads of one segment.
+
+    Player requests seeking inside the same archived subtitle segment share a
+    single verification round per batch.  The trusted ``manifest`` from
+    :meth:`Feed.freeze_clip`, the ordered ``replicas`` mapping and the
+    ``open_segment`` callback follow exactly the same contract as
+    :func:`clip_handler`.  At most ``read_limit`` replica open/read operations
+    run at once across the whole instance, and at most ``request_limit``
+    accepted body requests are in flight.
+    """
+
+    def __init__(self, manifest, replicas, open_segment, *, read_limit=2,
+                 request_limit=8):
+        if type(read_limit) is not int or not (
+                _COALESCED_READ_LIMIT_MIN <= read_limit
+                <= _COALESCED_READ_LIMIT_MAX):
+            raise ValueError('read_limit must be an integer from 1 to 4')
+        if type(request_limit) is not int or not (
+                _COALESCED_REQUEST_LIMIT_MIN <= request_limit
+                <= _COALESCED_REQUEST_LIMIT_MAX):
+            raise ValueError('request_limit must be an integer from 1 to 16')
+        clip_id, duration, first, previous_breaks, segments, total = \
+            _manifest_directory(manifest)
+        plan = _replica_plan(segments, replicas)
+        if not callable(open_segment):
+            raise ValueError('open_segment must be callable')
+        plan = {sequence: tuple(choices) for sequence, choices in plan.items()}
+
+        offsets, total = clip_layout(segments)
+        playlist = clip_playlist(clip_id, duration, first, previous_breaks,
+                                 segments, offsets)
+        self._clip_id = clip_id
+        self._segments = segments
+        self._offsets = offsets
+        self._total = total
+        self._playlist = playlist
+        self._read_slots = threading.BoundedSemaphore(read_limit)
+        self._request_slots = threading.BoundedSemaphore(request_limit)
+        self._spool_dir = tempfile.mkdtemp(prefix='coalesced-origin-')
+        # Belt-and-braces cleanup if a deployment drops the origin without
+        # calling close(); rmtree on an already-removed path is harmless.
+        self._finalizer = weakref.finalize(
+            self, shutil.rmtree, self._spool_dir, True, None)
+        self._coordinators = {
+            sequence: _SegmentCoordinator(
+                sequence, length, sha256, plan, open_segment,
+                self._read_slots, self._spool_dir)
+            for sequence, length, sha256, _flag in segments}
+        self.handler = self._build_handler()
+
+    def waiting_for(self, sequence):
+        """Requests still awaiting verified delivery of one segment.
+
+        Counts queued requests and requests whose batch is reading a replica,
+        but excludes requests that already got a verdict, a failure or a
+        timeout.  Unknown sequences report zero.
+        """
+        coordinator = self._coordinators.get(sequence)
+        if coordinator is None:
+            return 0
+        return coordinator.waiting_count()
+
+    def close(self):
+        """Remove the private spool directory.
+
+        Individual batch spools are already unlinked as soon as their batch
+        ends; this only removes the now-empty per-origin directory.  Safe to
+        call more than once.  A garbage-collected origin is cleaned up even
+        without an explicit call.
+        """
+        if self._finalizer.detach():
+            shutil.rmtree(self._spool_dir, ignore_errors=True)
+
+    def _build_handler(self):
+        origin = self
+        index_path = f'/clips/{self._clip_id}/index.m3u8'
+        bundle_path = f'/clips/{self._clip_id}/bundle.vtt'
+        segments = self._segments
+        offsets = self._offsets
+        total = self._total
+        playlist = self._playlist
+
+        class CoalescedClipHandler(BaseHTTPRequestHandler):
+            def _plain(self, status, body, extra=()):
+                self.send_response(status)
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                for name, value in extra:
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _range(self):
+                """Return (start, end, ranged) or None for an invalid range."""
+                headers = self.headers.get_all('Range') or []
+                if not headers:
+                    return 0, total - 1, False
+                if len(headers) != 1:
+                    return None
+                match = re.fullmatch(r'bytes=([0-9]+)-([0-9]*)',
+                                     headers[0].strip(), re.IGNORECASE)
+                if match is None:
+                    return None
+                start = int(match.group(1))
+                end_text = match.group(2)
+                if start > total - 1:
+                    return None
+                end = total - 1 if end_text == '' else int(end_text)
+                if end < start:
+                    return None
+                return start, min(end, total - 1), True
+
+            def _wait_budget_ms(self):
+                headers = self.headers.get_all('X-Archive-Wait-Ms') or []
+                if not headers:
+                    return _COALESCED_WAIT_DEFAULT_MS
+                if len(headers) != 1:
+                    return None
+                text = headers[0].strip()
+                if not text.isascii() or not text.isdecimal():
+                    return None
+                value = int(text)
+                if not _COALESCED_WAIT_MIN_MS <= value <= _COALESCED_WAIT_MAX_MS:
+                    return None
+                return value
+
+            def _serve_segment(self, sequence, low, high, deadline):
+                coordinator = origin._coordinators[sequence]
+                member = _CoalescedMember(deadline)
+                batch = coordinator.begin(member)
+                outcome = batch.join(member)
+                if outcome != 'VERIFIED':
+                    batch.end_segment(member, False)
+                    return outcome, None, None
+                return outcome, batch, (low, high, member)
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == index_path:
+                    self.send_response(200)
+                    self.send_header('Content-Type',
+                                     'application/vnd.apple.mpegurl')
+                    self.send_header('Content-Length', str(len(playlist)))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    self.wfile.write(playlist)
+                    return
+                if path != bundle_path:
+                    # Unknown routes never touch the archive or body quota.
+                    self._plain(404, b'unknown clip resource\n')
+                    return
+
+                # Range is judged first, then the wait budget, then the quota.
+                requested = self._range()
+                if requested is None:
+                    self._plain(416, b'range not satisfiable\n',
+                                (('Content-Range', f'bytes */{total}'),))
+                    return
+                wait_ms = self._wait_budget_ms()
+                if wait_ms is None:
+                    self._plain(400, b'invalid archive wait budget\n')
+                    return
+                if not origin._request_slots.acquire(blocking=False):
+                    # A full house never opens a replica.
+                    self._plain(503, b'origin busy\n')
+                    return
+
+                start, end, ranged = requested
+                hits = [(index, sequence, length, sha)
+                        for index, (sequence, length, sha, _flag)
+                        in enumerate(segments)
+                        if offsets[index] <= end
+                        and offsets[index] + length - 1 >= start]
+                headers_sent = False
+                try:
+                    for index, sequence, length, _sha in hits:
+                        segment_start = offsets[index]
+                        low = max(start, segment_start) - segment_start
+                        high = (min(end, segment_start + length - 1)
+                                - segment_start + 1)
+                        # Each intersected segment gets its own fresh budget,
+                        # measured on a monotonic clock; time spent sending
+                        # earlier segments is never deducted.
+                        deadline = time.monotonic() + wait_ms / 1000
+                        outcome, batch, handle = self._serve_segment(
+                            sequence, low, high, deadline)
+                        if not headers_sent:
+                            if outcome == 'TIMEOUT':
+                                self._plain(504, b'archive read timed out\n')
+                                return
+                            if outcome != 'VERIFIED':
+                                self._plain(502,
+                                            b'clip segment unavailable\n')
+                                return
+                            self.send_response(206 if ranged else 200)
+                            self.send_header('Content-Type', 'text/vtt')
+                            self.send_header('Content-Length',
+                                             str(end - start + 1))
+                            self.send_header('Cache-Control', 'no-store')
+                            self.send_header('Accept-Ranges', 'bytes')
+                            if ranged:
+                                self.send_header(
+                                    'Content-Range',
+                                    f'bytes {start}-{end}/{total}')
+                            self.end_headers()
+                            headers_sent = True
+                        elif outcome != 'VERIFIED':
+                            # Keep the already delivered bytes and the original
+                            # Content-Length; simply stop sending and close.
+                            self.close_connection = True
+                            return
+                        spool_low, spool_high, member = handle
+                        try:
+                            batch.stream_verified(self.wfile.write,
+                                                  spool_low, spool_high)
+                        except OSError:
+                            self.close_connection = True
+                            return
+                        finally:
+                            batch.end_segment(member, True)
+                finally:
+                    origin._request_slots.release()
+
+            def log_message(self, fmt, *args):
+                pass
+
+        return CoalescedClipHandler
