@@ -159,6 +159,94 @@ class Feed:
             'segments': segments,
         }
 
+    def freeze_edit(self, clip_id, spans):
+        """Freeze an edited selection of live segments as one film order.
+
+        ``spans`` holds 1 to 128 half-open live-sequence ranges.  Their
+        expansions may overlap, repeat or lie in any order; every expanded
+        position becomes one film position, and duplicates are charged again
+        to both the position and byte limits.  All selected segments come
+        from one retention view, so grace slots are usable even though they
+        are no longer listed.
+
+        The result is plain JSON-safe data: ``manifest`` uses the same fields
+        as :meth:`freeze_clip` (film positions numbered from zero) and can be
+        handed to :func:`clip_handler` unchanged once the film has been fully
+        exported.  ``source_sequences`` names the live sequence behind each
+        film position, in film order.  A discontinuity is carried from the
+        selected source segment itself and is added after the first position
+        whenever the source sequence does not continue the previous one.
+        """
+        if not isinstance(clip_id, str) or _CLIP_NAME.fullmatch(clip_id) is None:
+            raise ValueError('invalid clip id')
+        if not isinstance(spans, (list, tuple)) or not 1 <= len(spans) <= _MAX_CLIP_SEGMENTS:
+            raise ValueError('spans must hold 1 to 128 ranges')
+        ranges = []
+        positions = 0
+        for span in spans:
+            if not isinstance(span, (list, tuple)) or len(span) != 2:
+                raise ValueError('each span must be a (first, stop) pair')
+            first, stop = span
+            _bounded_int(first, 0, _MAX_NUMBER)
+            _bounded_int(stop, 0, _STOP_MAX)
+            count = stop - first
+            if count < 1 or count > _MAX_CLIP_SEGMENTS:
+                raise ValueError('edit range must hold 1 to 128 segments')
+            if first + count - 1 > _MAX_NUMBER:
+                raise ValueError('edit range exceeds the sequence range')
+            positions += count
+            if positions > _MAX_CLIP_SEGMENTS:
+                raise ValueError('edit expands to more than 128 film positions')
+            ranges.append((first, count))
+
+        with self._lock:
+            retained = tuple(self._segments)
+        if not retained:
+            raise ValueError('edit range is outside live retention')
+        base = retained[0].sequence
+
+        source_sequences = []
+        details = {}
+        total = 0
+        for first, count in ranges:
+            start = first - base
+            if start < 0 or start + count > len(retained):
+                raise ValueError('edit range is outside live retention')
+            for offset in range(count):
+                segment = retained[start + offset]
+                source = segment.sequence
+                length = len(segment.payload)
+                if length > _MAX_CLIP_SEGMENT_BYTES:
+                    raise ValueError('edit segment exceeds the byte limit')
+                total += length
+                if total > _MAX_CLIP_BYTES:
+                    raise ValueError('edit exceeds the byte view limit')
+                source_sequences.append(source)
+                if source not in details:
+                    details[source] = (length, hashlib.sha256(
+                        segment.payload).hexdigest(), bool(segment.discontinuity))
+
+        segments = []
+        previous = None
+        for index, source in enumerate(source_sequences):
+            length, sha256, carried = details[source]
+            spliced = previous is not None and source != previous + 1
+            segments.append({
+                'sequence': index,
+                'length': length,
+                'sha256': sha256,
+                'discontinuity': bool(carried or spliced),
+            })
+            previous = source
+        manifest = {
+            'clip_id': clip_id,
+            'duration': self._duration,
+            'first': 0,
+            'discontinuity_sequence': 0,
+            'segments': segments,
+        }
+        return {'manifest': manifest, 'source_sequences': source_sequences}
+
 
 def handler(feed):
     class Origin(BaseHTTPRequestHandler):
@@ -816,6 +904,397 @@ def clip_handler(manifest, replicas, open_segment, *, maintenance=None):
             pass
 
     return ClipOrigin
+
+
+# --------------------------------------------------------------- edit export
+_EDIT_CHUNK = 65536
+_EDIT_MANIFEST_FIELDS = frozenset(('manifest', 'source_sequences'))
+
+
+def _edit_directory(edit):
+    """Validate a frozen edit directory and return its immutable plan.
+
+    The plan is ``(clip_id, duration, segments, sources, offsets, total,
+    by_source)``.  ``segments`` has the validated manifest-segment shape,
+    ``sources`` maps every film position to its live sequence and
+    ``by_source`` maps each distinct live sequence to its length, SHA-256 and
+    the film spans that carry it.
+    """
+    if not isinstance(edit, dict) or set(edit) != _EDIT_MANIFEST_FIELDS:
+        raise ValueError('invalid edit directory fields')
+    manifest = edit['manifest']
+    clip_id, duration, first, previous_breaks, segments, total = \
+        _manifest_directory(manifest)
+    if first != 0 or previous_breaks != 0:
+        raise ValueError('an edit must start at film position zero')
+    sources = edit['source_sequences']
+    if not isinstance(sources, (list, tuple)) or len(sources) != len(segments):
+        raise ValueError('source_sequences must cover every film position')
+    checked = []
+    for index, source in enumerate(sources):
+        checked.append(_bounded_int(source, 0, _MAX_NUMBER))
+        if type(segments[index][3]) is not bool:
+            raise ValueError('invalid edit discontinuity flag')
+    _check_edit_breaks(checked, segments)
+    offsets, layout_total = clip_layout(segments)
+    if layout_total != total:
+        raise ValueError('edit byte view is inconsistent')
+    # A repeated live sequence must always stand for identical film bytes; a
+    # later position may not silently choose different content for it.
+    by_source = {}
+    for index, source in enumerate(checked):
+        _sequence, length, sha256, _flag = segments[index]
+        entry = by_source.get(source)
+        if entry is None:
+            entry = by_source[source] = {
+                'length': length, 'sha256': sha256, 'spans': []}
+        elif (length, sha256) != (entry['length'], entry['sha256']):
+            raise ValueError('one live sequence maps to conflicting film bytes')
+        entry['spans'].append((offsets[index], length))
+    return (clip_id, duration, segments, tuple(checked), offsets, total,
+            by_source)
+
+
+def _check_edit_breaks(sources, segments):
+    """Every film position that does not continue its predecessor is marked."""
+    previous = None
+    for index, source in enumerate(sources):
+        if (previous is not None and source != previous + 1
+                and not segments[index][3]):
+            raise ValueError('a film splice position must be marked as a discontinuity')
+        previous = source
+
+
+def _edit_replica_plan(sources, replicas):
+    """Validate the deduplicated per-source replica mapping.
+
+    Keys are the distinct live sequences of the edit; each value holds one or
+    two ordered ``(replica_name, local_sequence)`` references.
+    """
+    if not isinstance(replicas, dict):
+        raise ValueError('replicas must be a dictionary')
+    expected = set(sources)
+    keys = set()
+    for key in replicas:
+        if type(key) is not int:
+            raise ValueError('replica keys must be live sequence integers')
+        keys.add(key)
+    if keys != expected:
+        raise ValueError('replicas must cover every selected live sequence')
+    plan = {}
+    for sequence in sorted(expected):
+        choices = replicas[sequence]
+        if not isinstance(choices, (list, tuple)) or not 1 <= len(choices) <= 2:
+            raise ValueError('each selected sequence needs one or two replicas')
+        frozen = []
+        names = set()
+        for choice in choices:
+            if not isinstance(choice, (list, tuple)) or len(choice) != 2:
+                raise ValueError('invalid replica reference')
+            name, local = choice
+            if not isinstance(name, str) or _CLIP_NAME.fullmatch(name) is None:
+                raise ValueError('invalid replica name')
+            if name in names:
+                raise ValueError('replica names must be distinct for one sequence')
+            names.add(name)
+            frozen.append((name, _bounded_int(local, 0, _MAX_NUMBER)))
+        plan[sequence] = tuple(frozen)
+    return plan
+
+
+def _fill_region(spool_descriptor, spool_offset, length, target_offset,
+                 write_at):
+    """Stream a verified region into the target in bounded write chunks.
+
+    Returns ``(written, complete)``; a target write error, an exhausted
+    spool, or a write callback that declines the offered bytes leaves
+    ``complete`` false and carries back what was accepted.  Delivery never
+    aborts the round: other positions and other sequences still proceed.
+    """
+    position = 0
+    while position < length:
+        count = min(_EDIT_CHUNK, length - position)
+        chunk = os.pread(spool_descriptor, count, spool_offset + position)
+        if not chunk:
+            return position, False
+        data = chunk
+        while data:
+            try:
+                accepted = write_at(target_offset + position, data)
+            except OSError:
+                return position, False
+            if type(accepted) is not int or not 1 <= accepted <= len(data):
+                return position, False
+            position += accepted
+            data = data[accepted:]
+    return position, True
+
+
+def _verify_target_region(read_at, target_offset, length, sha256):
+    """Read a film position back from the target and confirm its digest."""
+    digest = hashlib.sha256()
+    position = 0
+    while position < length:
+        chunk = read_at(target_offset + position,
+                        min(_EDIT_CHUNK, length - position))
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            return False
+        if not chunk or len(chunk) > length - position:
+            return False
+        digest.update(chunk)
+        position += len(chunk)
+    return digest.hexdigest() == sha256
+
+
+def _mirror_target(read_at, total, mirror_descriptor):
+    """Copy the target's readable prefix into a private spool, bounded.
+
+    Reading stops at the first empty read (or a target error); the returned
+    count is the exact number of bytes this round actually received and
+    spooled, so a film position is only audited from delivered target bytes.
+    """
+    offset = 0
+    while offset < total:
+        try:
+            chunk = read_at(offset, min(_EDIT_CHUNK, total - offset))
+        except OSError:
+            break
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            raise ValueError('read_at must return bytes')
+        if not chunk:
+            break
+        if len(chunk) > total - offset:
+            raise ValueError('read_at returned bytes beyond the film view')
+        view = memoryview(chunk)
+        while view:
+            try:
+                written = os.write(mirror_descriptor, view)
+            except OSError:
+                return offset
+            if written < 1:
+                return offset
+            view = view[written:]
+        offset += len(chunk)
+    return offset
+
+
+def _hash_spool_region(descriptor, offset, length):
+    """Return ``(count, digest)`` for a region of a private spool."""
+    digest = hashlib.sha256()
+    position = 0
+    while position < length:
+        chunk = os.pread(descriptor, min(_EDIT_CHUNK, length - position),
+                         offset + position)
+        if not chunk:
+            break
+        digest.update(chunk)
+        position += len(chunk)
+    return position, digest.hexdigest()
+
+
+def _verify_replica_round(source, entry, choices, open_segment, directory):
+    """Verify one live sequence from its ordered replicas, once per round.
+
+    Each configured replica is opened at most once and its body is streamed,
+    whole, into a private spool while the length and digest are computed; a
+    body is never assembled from two replicas, and the shared source bytes
+    are then reused for every film position of the sequence.  Returns an open
+    read-only spool descriptor and its path, or ``(None, None)`` when every
+    choice failed.  A spool whose short disk write failed is discarded.
+    """
+    length, sha256 = entry['length'], entry['sha256']
+    for attempt, (name, local) in enumerate(choices):
+        path = os.path.join(directory, f'src-{source}-{attempt}.part')
+        manager = reader = descriptor = None
+        spooled = 0
+        try:
+            manager = open_segment(name, local)
+            reader = manager.__enter__()
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                 0o600)
+        except (OSError, ValueError, TypeError):
+            if manager is not None:
+                try:
+                    manager.__exit__(None, None, None)
+                except Exception:
+                    pass
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            continue
+        verified = False
+        try:
+            digest = hashlib.sha256()
+            position = 0
+            while position < length:
+                chunk = reader.read(min(_EDIT_CHUNK, length - position))
+                if not chunk or len(chunk) > length - position:
+                    break
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written < 1:
+                        break
+                    view = view[written:]
+                    spooled += written
+                position += len(chunk)
+            if (position == length and spooled == length
+                    and digest.hexdigest() == sha256 and not reader.read(1)):
+                verified = True
+        except (OSError, ValueError, TypeError):
+            verified = False
+        finally:
+            try:
+                manager.__exit__(None, None, None)
+            except Exception:
+                pass
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if verified:
+            return os.open(path, os.O_RDONLY), path
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return None, None
+
+
+def export_edit(edit, replicas, open_segment, read_at, write_at):
+    """Export one frozen edit into a caller-owned random-access target.
+
+    ``edit`` is the JSON-safe directory from :meth:`Feed.freeze_edit`; its
+    ``manifest`` is byte-for-byte the VOD playlist directory once every film
+    position is confirmed.  ``replicas`` maps the *deduplicated* live
+    sequences to one or two ordered ``(replica_name, local_sequence)``
+    references, and ``open_segment`` follows :func:`clip_handler`'s contract.
+
+    Each round audits the target's actually resident bytes and repairs every
+    missing position from another verified position of the same live
+    sequence when one exists, opening no archive in that case.  Otherwise the
+    sequence is verified once from its ordered replicas and every one of its
+    positions is filled from that single verified body.  A position is only
+    reported verified after it was read back from the target with the
+    expected digest.  At most one replica open happens per configured
+    reference per round, however many film positions share the sequence.
+
+    Returns ``{"ready", "verified", "source_unavailable", "target_unavailable"}``
+    with the three lists ascending, disjoint and covering every film position.
+    Structural problems in the arguments raise ``ValueError`` before any
+    replica is opened or the target is touched; target ``OSError`` failures
+    only reduce what this round can confirm.
+    """
+    plan = _edit_directory(edit)
+    clip_id, duration, segments, sources, offsets, total, by_source = plan
+    replica_plan = _edit_replica_plan(sources, replicas)
+    if not callable(open_segment) or not callable(read_at) or not callable(write_at):
+        raise ValueError('open_segment, read_at and write_at must be callable')
+
+    directory = tempfile.mkdtemp(prefix='edit-export-')
+    open_spools = []
+    try:
+        mirror_path = os.path.join(directory, 'target.mirror')
+        mirror_descriptor = os.open(mirror_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC,
+                                    0o600)
+        open_spools.append(mirror_descriptor)
+        resident = _mirror_target(read_at, total, mirror_descriptor)
+
+        verified_positions = set()
+        for index, (_sequence, length, sha256, _flag) in enumerate(segments):
+            span = offsets[index]
+            if span + length <= resident:
+                count, digest = _hash_spool_region(mirror_descriptor, span, length)
+                if count == length and digest == sha256:
+                    verified_positions.add(index)
+
+        donors = {}
+        for index in sorted(verified_positions):
+            donors.setdefault(sources[index], index)
+        last_use = {}
+        for index, source in enumerate(sources):
+            last_use[source] = index
+
+        state = {}          # source -> ('target', index) | ('archive', fd)
+        archive_descriptors = {}
+        verified = []
+        source_unavailable = []
+        target_unavailable = []
+
+        for index, source in enumerate(sources):
+            if index in verified_positions:
+                verified.append(index)
+                continue
+            current = state.get(source)
+            if current == 'failed':
+                source_unavailable.append(index)
+                continue
+            if current is None:
+                if source in donors:
+                    state[source] = ('target', donors[source])
+                else:
+                    descriptor, path = _verify_replica_round(
+                        source, by_source[source], replica_plan[source],
+                        open_segment, directory)
+                    if descriptor is None:
+                        state[source] = 'failed'
+                        source_unavailable.append(index)
+                        continue
+                    archive_descriptors[source] = descriptor
+                    open_spools.append(descriptor)
+                    state[source] = ('archive', descriptor)
+                current = state[source]
+
+            length = segments[index][1]
+            sha256 = segments[index][2]
+            if isinstance(current, tuple) and current[0] == 'target':
+                spool_descriptor = mirror_descriptor
+                spool_offset = offsets[current[1]]
+            else:
+                spool_descriptor = current[1]
+                spool_offset = 0
+            _written, complete = _fill_region(
+                spool_descriptor, spool_offset, length, offsets[index], write_at)
+            if not complete:
+                target_unavailable.append(index)
+            else:
+                try:
+                    confirmed = _verify_target_region(
+                        read_at, offsets[index], length, sha256)
+                except OSError:
+                    confirmed = False
+                if confirmed:
+                    verified.append(index)
+                else:
+                    target_unavailable.append(index)
+
+            if index == last_use[source]:
+                entry = archive_descriptors.pop(source, None)
+                if entry is not None:
+                    try:
+                        os.close(entry)
+                    except OSError:
+                        pass
+                    if entry in open_spools:
+                        open_spools.remove(entry)
+
+        ready = len(verified) == len(sources)
+        return {
+            'ready': ready,
+            'verified': verified,
+            'source_unavailable': source_unavailable,
+            'target_unavailable': target_unavailable,
+        }
+    finally:
+        for descriptor in open_spools:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 # ----------------------------------------------------------- rolling origin

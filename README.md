@@ -102,6 +102,103 @@ closed early so the player notices it received fewer bytes than
 `Content-Length` promised. The player should simply retry the same byte range
 or playlist later; the handler retains no segment body between requests.
 
+## Editing a broadcast with replayed segments
+
+A finished broadcast may be cut down for a replay: drop the ad break and
+move an earlier passage to the end. `Feed.freeze_edit(clip_id, spans)` takes
+one to 128 half-open live-sequence ranges that may overlap, repeat or arrive
+in any order, and freezes their expansion as a single film. It reads from one
+consistent retention view (grace slots included), refuses the call if any
+selected segment is expired or unpublished, and leaves the live feed's
+sequence, playlist and retention untouched. Every expanded position is one
+film position, and a duplicate position is charged again to the 128-position
+and 64 MiB limits.
+
+```python
+import json
+from subtitle_origin import Feed, export_edit
+
+feed = Feed(window=4, grace=2, duration=2, byte_limit=1 << 20)
+# ... publish live segments 0..3 ...
+
+# Film = [0, 1, 3, 1]: keep 0-1, append 3, then replay 1 at the tail.
+edit = feed.freeze_edit('replay-9', [(0, 2), (3, 4), (1, 2)])
+json.dump(edit, open('replay-9.json', 'w'))
+```
+
+The result is JSON-safe `{"manifest": ..., "source_sequences": [...]}`.
+`source_sequences` names the live sequence behind every film position, in
+film order. `manifest` carries the same fields as `freeze_clip` but numbers
+the film from `first = 0` with `discontinuity_sequence = 0`; each position's
+duration, byte length and full SHA-256 are the selected source segment's.
+Discontinuities are carried from the selected source segment itself, and any
+film position whose source does not continue its predecessor gets one too.
+Historical breaks before the selection are not counted.
+
+`manifest` is exactly what `clip_handler` already serves, so once the film is
+complete you can publish it through the unchanged VOD path. Before that,
+write it with `export_edit`:
+
+```python
+def read_at(offset, size): ...     # return up to size resident target bytes
+def write_at(offset, data): ...    # return the positive prefix accepted
+
+replicas = {0: [('primary', 0)],
+            1: [('primary', 1), ('backup', 1)],
+            3: [('primary', 3)]}   # keys are the *deduplicated* live sequences
+
+report = export_edit(edit, replicas, open_segment, read_at, write_at)
+if report['ready']:
+    # Every film position is confirmed: publish `edit['manifest']` via
+    # clip_handler / RollingClipOrigin exactly like a frozen clip.
+    ...
+```
+
+`replicas` and `open_segment` follow the archived-clip contract, but the
+mapping is keyed by the distinct live sequences the edit selects, not by
+film position: one live sequence may appear many times in the film. The
+target is owned by the caller for this round (no other writers, not yet
+published). `read_at(offset, size)` and `write_at(offset, data)` take
+1-65536-byte requests, may short-read or short-write, and may raise `OSError`
+after partially writing; the export only touches the film's byte range and
+never truncates. Structural problems in the arguments raise `ValueError`
+before any replica is opened or the target is read.
+
+Each call is one resumable round. It first reads the target's actual
+surviving bytes and re-verifies every film position from that content alone
+(never from a previous round's memory or write results). A missing position
+is refilled from any already-verified position of the same live sequence in
+the target whenever one exists, and only otherwise is the sequence opened
+from its ordered replicas and verified once for all of its positions. At most
+one open happens per configured replica reference per round, no matter how
+many film positions share the sequence. A position is reported verified only
+after it was written and then read back with the expected digest; a replica
+that fails full verification never authorizes a position it partially
+supplied.
+
+The return value is
+
+```python
+{"ready": bool,
+ "verified": [film position, ...],
+ "source_unavailable": [...],
+ "target_unavailable": [...]}
+```
+
+All three lists are ascending, disjoint and together cover every film
+position. `source_unavailable` means no trustworthy body was obtained for
+that position (its live sequence could not be verified from any replica);
+`target_unavailable` means the body was known but the target could not write
+or read it back. `ready` is true only when `verified` covers every position,
+and only then may the caller publish `edit["manifest"]` as a complete
+package. Unverified bytes left by a failed write are never counted; simply
+reopen the same target and call `export_edit` again to resume, or use the
+unchanged `clip_handler` / `RollingClipOrigin` path once `ready` is true.
+
+The export streams through private temporary spool files, so neither a
+complete archive segment nor the whole film has to fit on the Python heap;
+spools are removed when the call returns.
+
 ## Hot-swappable clip origin
 
 When an archive migration changes where the replica bytes live, the serving
@@ -353,10 +450,20 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B edit_demo.py
 ```
 
 Expected demonstration output:
 
 ```text
 playlist=0->1 old_segment=200 over_quota=unchanged expired_segment=404 discontinuity=1
+```
+
+`edit_demo.py` freezes the film `[0, 1, 3, 1]`, exports it into a real target
+file, resumes by reopening that same target when a round is not ready, and
+serves the exported bundle through `clip_handler`; it prints
+
+```text
+ready= True verified= [0, 1, 2, 3]
+playlist_breaks= 2 splice_bytes= b'0\nzer'
 ```
